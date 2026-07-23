@@ -1,7 +1,7 @@
 {
   "name": "codex-micro-light",
-  "version": "0.1.0",
-  "description": "Control a Codex Micro Agent-key light from Codex tasks and automations.",
+  "version": "0.1.1",
+  "description": "Control Codex Micro Agent-key lights and the ambient ring from Codex tasks and automations.",
   "author": {
     "name": "Pejman",
     "url": "https://github.com/pejmanjohn"
@@ -14,7 +14,7 @@
   "interface": {
     "displayName": "Codex Micro Light",
     "shortDescription": "Signal task results on a Codex Micro.",
-    "longDescription": "Flash the Agent key assigned to the current Codex task in any color or built-in effect, including automation notifications.",
+    "longDescription": "Flash the Agent key assigned to the current Codex task or animate the device-global ambient ring in any supported color and effect.",
     "developerName": "Pejman",
     "category": "Productivity",
     "capabilities": ["Local device lighting"],

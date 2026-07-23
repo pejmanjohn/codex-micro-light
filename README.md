@@ -2,9 +2,9 @@
 
 [![test](https://github.com/pejmanjohn/codex-micro-light/actions/workflows/test.yml/badge.svg)](https://github.com/pejmanjohn/codex-micro-light/actions/workflows/test.yml)
 
-Control the Agent-key LEDs on a Work Louder Codex Micro from Codex tasks and automations.
+Control the Agent-key LEDs and outer ambient ring on a Work Louder Codex Micro from Codex tasks and automations.
 
-This repository distributes the `$setmicrolight` skill as a minimal Codex plugin. The skill resolves the task that invoked it, finds that task's physical Agent key, and displays a named color, any `#RRGGBB` value, or a built-in lighting effect without changing the other five Agent keys.
+This repository distributes the `$setmicrolight` skill as a minimal Codex plugin. By default, the skill resolves the task that invoked it, finds that task's physical Agent key, and changes only that LED. It can also target the device-global outer ambient ring with `--zone ambient`.
 
 > [!IMPORTANT]
 > This is an unofficial, experimental integration. It uses a private Codex Micro HID command that could change after a ChatGPT, Work Louder Input, or firmware update.
@@ -83,7 +83,7 @@ codex plugin marketplace remove codex-micro-light
 To pin a known release instead of following `main`, add the marketplace with a Git tag:
 
 ```bash
-codex plugin marketplace add pejmanjohn/codex-micro-light --ref v0.1.0
+codex plugin marketplace add pejmanjohn/codex-micro-light --ref v0.1.1
 ```
 
 ## Use
@@ -95,13 +95,26 @@ $setmicrolight green
 $setmicrolight Flash this task purple for 20 seconds.
 $setmicrolight Cycle this task's light through a rainbow.
 $setmicrolight Clear this task's custom light.
+$setmicrolight Run a green snake around the outer ambient ring.
 ```
 
 Supported named colors are `green`, `blue`, `red`, `orange`, `yellow`, `purple`, `pink`, `cyan`, and `white`. You can also use any six-digit RGB value such as `#A855F7`.
 
-Supported effects are `solid`, `breath`, `shallow-breath`, `snake`, `rainbow`, and `gradient`.
+Agent-key effects are `solid`, `breath`, `shallow-breath`, and `rainbow`. The spatial `snake` and `gradient` effects require the multi-LED ambient ring and are rejected for an individual Agent key instead of silently rendering it dark.
 
 The default notification is a green breathing light with a 30-second hold. The hold repeatedly reasserts the chosen state so Codex's normal task-status repaint does not immediately replace it. After the hold ends, the helper stops and the next normal Codex update regains control.
+
+### Control the ambient ring
+
+Ask Codex to target the outer ring instead of the current task key:
+
+```text
+$setmicrolight Run a green snake around the outer ring for 30 seconds.
+$setmicrolight Set the outer ring to a purple gradient without a hold.
+$setmicrolight Stop the active outer-ring hold and turn the ring off.
+```
+
+Ambient effects are `solid`, `snake`, `rainbow`, `breath`, `gradient`, and `shallow-breath`. The ring is device-global, so it does not use a task assignment and cannot be combined with `--slot`, `--thread-id`, or `resolve`.
 
 ## Use with automations
 
@@ -133,7 +146,7 @@ The skill never guesses when it cannot resolve the invoking task safely.
 
 ## Safety and privacy
 
-- Changes one Agent-key LED at a time.
+- Changes one Agent-key LED at a time by default. Ambient commands use the firmware's complete lighting configuration, with the general-key side off and the outer-ring side selected; Agent-key statuses remain independent.
 - Does not modify firmware or keyboard layers.
 - Does not install a daemon or LaunchAgent.
 - Does not send task, email, notification, or credential data to the device—only color and animation settings.

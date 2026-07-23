@@ -1,4 +1,4 @@
 interface:
   display_name: "Set Micro Light"
-  short_description: "Flash the current task's Codex Micro Agent key"
+  short_description: "Control a Codex Micro Agent key or ambient ring"
   default_prompt: "Use $setmicrolight to hold a breathing green alert on this task's Codex Micro Agent key against repaints for 30 seconds."
