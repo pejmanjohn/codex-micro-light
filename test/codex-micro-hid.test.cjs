@@ -4,7 +4,12 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
+  CodexMicroHid,
+  createAmbientLightingConfig,
+  createLightingSide,
+  createOffAmbientLightingConfig,
   createOffThreadState,
+  createOffLightingSide,
   createThreadState,
   frameRpcRequest,
   parseColor,
@@ -39,6 +44,111 @@ test("creates an explicit off state", () => {
     sk: 0,
     sa: 0,
   });
+});
+
+test("rejects strip-only effects for an individual Agent key", () => {
+  for (const effect of ["snake", "gradient", 2, 5]) {
+    assert.throws(
+      () => createThreadState({ slot: 0, effect }),
+      /spatial effect; use --zone ambient/,
+    );
+  }
+});
+
+test("creates every ambient lighting effect with the firmware config shape", () => {
+  const effects = [
+    ["off", 0],
+    ["solid", 1],
+    ["snake", 2],
+    ["rainbow", 3],
+    ["breath", 4],
+    ["gradient", 5],
+    ["shallow-breath", 6],
+  ];
+
+  for (const [name, code] of effects) {
+    assert.deepEqual(
+      createLightingSide({
+        color: "#12ABEF",
+        brightness: 0.75,
+        effect: name,
+        speed: 0.25,
+      }),
+      {
+        e: code,
+        b: 0.75,
+        s: 0.25,
+        m: 0,
+        c: 0x12abef,
+      },
+    );
+    assert.equal(createLightingSide({ effect: code }).e, code);
+  }
+});
+
+test("creates an exact all-off lighting side", () => {
+  assert.deepEqual(createOffLightingSide(), {
+    e: 0,
+    b: 0,
+    s: 0,
+    m: 0,
+    c: 0,
+  });
+});
+
+test("creates a full ambient config while keeping all keys off", () => {
+  assert.deepEqual(
+    createAmbientLightingConfig({
+      color: "#00FF4C",
+      brightness: 0.8,
+      effect: "snake",
+      speed: 0.35,
+    }),
+    {
+      keys: {
+        e: 0,
+        b: 0,
+        s: 0,
+        m: 0,
+        c: 0,
+      },
+      ambient: {
+        e: 2,
+        b: 0.8,
+        s: 0.35,
+        m: 0,
+        c: 0x00ff4c,
+      },
+    },
+  );
+});
+
+test("creates an exact all-off ambient lighting config", () => {
+  assert.deepEqual(createOffAmbientLightingConfig(), {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+  });
+});
+
+test("sends a lighting config directly to the ambient RGB RPC", async () => {
+  const device = new CodexMicroHid();
+  const config = createAmbientLightingConfig({
+    color: "#A855F7",
+    effect: "gradient",
+  });
+  const calls = [];
+  device.call = async (method, params) => {
+    calls.push({ method, params });
+    return { result: true };
+  };
+
+  assert.deepEqual(await device.setLightingConfig(config), { result: true });
+  assert.deepEqual(calls, [
+    {
+      method: "v.oai.rgbcfg",
+      params: config,
+    },
+  ]);
 });
 
 test("frames JSON-RPC into 64-byte HID reports", () => {

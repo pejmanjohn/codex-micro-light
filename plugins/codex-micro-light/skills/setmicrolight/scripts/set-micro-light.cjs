@@ -8,11 +8,17 @@ const os = require("node:os");
 const path = require("node:path");
 
 const {
+  AGENT_EFFECT_NAMES,
+  AMBIENT_EFFECT_NAMES,
   CodexMicroHid,
+  createAmbientLightingConfig,
   createOffThreadState,
+  createOffAmbientLightingConfig,
   createThreadState,
+  isSpatialEffect,
   parseColor,
 } = require("./lib/codex-micro-hid.cjs");
+const { acquireHidWriteLock } = require("./lib/hid-write-lock.cjs");
 const { resolveAgentSlot } = require("./lib/resolve-agent-slot.cjs");
 
 const COMMANDS = new Set(["flash", "set", "clear", "resolve", "help"]);
@@ -26,10 +32,12 @@ const VALUE_OPTIONS = new Set([
   "slot",
   "speed",
   "thread-id",
+  "zone",
 ]);
 const DEFAULT_HOLD_SECONDS = 30;
 const DEFAULT_INTERVAL_MS = 1_000;
 const MAX_HOLD_SECONDS = 3_600;
+const MAX_CLAIM_GENERATIONS = 8;
 
 const NAMED_COLORS = Object.freeze({
   blue: "304ffe",
@@ -46,6 +54,7 @@ const NAMED_COLORS = Object.freeze({
 function helpText() {
   return `Usage:
   set-micro-light [flash] [COLOR] [--hold-seconds 30] [--effect breath]
+  set-micro-light flash [COLOR] --zone ambient [--effect snake]
   set-micro-light set [COLOR]
   set-micro-light clear
   set-micro-light resolve [--dry-run]
@@ -53,22 +62,27 @@ function helpText() {
 Targeting:
   The current task is resolved from CODEX_THREAD_ID and the Codex Micro Agent-key
   source. Use --slot 1..6 only as an explicit physical-key override.
+  Use --zone ambient to target the device-wide outer ring without a task or slot.
 
 Colors:
   green, blue, red, orange, yellow, purple, pink, cyan, white, or #RRGGBB
 
-Effects:
-  solid, breath, shallow-breath, snake, rainbow, gradient
+Agent-key effects:
+  ${AGENT_EFFECT_NAMES.join(", ")}
+
+Ambient-ring effects:
+  ${AMBIENT_EFFECT_NAMES.join(", ")}
 
 Options:
   --color VALUE          Color name or six-digit RGB value
-  --effect VALUE         Lighting effect (default: breath)
+  --effect VALUE         Lighting effect (default: Agent breath; ambient snake)
   --brightness 0..1      Brightness (default: 1)
   --speed 0..1           Animation speed (default: 0.4)
   --hold-seconds N       Defend the flash from Codex repaints (default: 30)
   --interval-ms N        Reassert interval (default: 1000)
   --thread-id ID         Resolve a specific Codex task
   --slot 1..6            Override automatic task targeting
+  --zone agent|ambient   Target an Agent key (default) or the outer ambient ring
   --foreground           Keep the reassert loop attached to this command
   --dry-run              Resolve and validate without touching hardware`;
 }
@@ -144,6 +158,11 @@ function resolveColor(value = "green") {
 }
 
 function normalizeOptions(options) {
+  const zone = options.zone ?? "agent";
+  if (zone !== "agent" && zone !== "ambient") {
+    throw new Error("--zone must be agent or ambient");
+  }
+
   const holdSeconds = finiteNumber(
     options["hold-seconds"],
     "--hold-seconds",
@@ -168,13 +187,14 @@ function normalizeOptions(options) {
     brightness: unitInterval(options.brightness, "--brightness", 1),
     color: resolveColor(options.color),
     dryRun: options["dry-run"] === true,
-    effect: options.effect ?? "breath",
+    effect: options.effect ?? (zone === "ambient" ? "snake" : "breath"),
     foreground: options.foreground === true,
     holdMs: Math.round(holdSeconds * 1_000),
     intervalMs,
     slot: options.slot,
     speed: unitInterval(options.speed, "--speed", 0.4),
     threadId: options["thread-id"],
+    zone,
   };
 }
 
@@ -183,7 +203,28 @@ function claimDirectory() {
   return path.join(os.tmpdir(), `codex-micro-light-${uid}`);
 }
 
+async function withClaimPublicationLock(callback, dependencies = {}) {
+  const acquireLock = dependencies.acquireLock ?? acquireHidWriteLock;
+  const release = await acquireLock(
+    { lockPath: path.join(claimDirectory(), "claim-publication.lock") },
+    dependencies,
+  );
+  let result;
+  try {
+    result = await callback();
+  } finally {
+    try {
+      await release();
+    } catch {
+      // Preserve a callback error or its durable result. The OS releases the
+      // file lock when its helper exits, even if cleanup reports a failure.
+    }
+  }
+  return result;
+}
+
 function claimIdForTarget(target) {
+  if (target?.zone === "ambient") return "ambient";
   if (target?.source === "explicit") return `slot-${target.slot}`;
   if (!target?.threadId) {
     throw new Error("A task-backed light claim requires a Codex thread ID");
@@ -197,7 +238,7 @@ function claimIdForTarget(target) {
 }
 
 function claimPathForId(claimId) {
-  if (!/^(slot-[1-6]|thread-[0-9a-f]{32})$/.test(claimId)) {
+  if (!/^(ambient|slot-[1-6]|thread-[0-9a-f]{32})$/.test(claimId)) {
     throw new Error("Invalid light-claim identifier");
   }
   return path.join(claimDirectory(), `${claimId}--`);
@@ -225,24 +266,40 @@ function writeClaim(
     { encoding: "utf8", mode: 0o600 },
   );
   fileSystem.renameSync(temporary, destination);
+  pruneClaims(claimId, fileSystem);
   return destination;
 }
 
-function readClaim(claimId, fileSystem = fs) {
+function claimCandidates(claimId, fileSystem = fs) {
   const prefix = path.basename(claimPathForId(claimId));
-  let candidates;
   try {
-    candidates = fileSystem
+    return fileSystem
       .readdirSync(claimDirectory())
       .filter((name) => name.startsWith(prefix) && name.endsWith(".json"))
       .sort()
       .reverse();
   } catch (error) {
-    if (error?.code === "ENOENT") return null;
+    if (error?.code === "ENOENT") return [];
     throw error;
   }
+}
 
-  for (const name of candidates) {
+function pruneClaims(claimId, fileSystem = fs) {
+  if (typeof fileSystem.unlinkSync !== "function") return;
+  try {
+    for (const name of claimCandidates(claimId, fileSystem).slice(
+      MAX_CLAIM_GENERATIONS,
+    )) {
+      fileSystem.unlinkSync(path.join(claimDirectory(), name));
+    }
+  } catch {
+    // The new generation is already durable; pruning must not turn success
+    // into a partial failure. A later publication can retry cleanup.
+  }
+}
+
+function readClaim(claimId, fileSystem = fs) {
+  for (const name of claimCandidates(claimId, fileSystem)) {
     try {
       return JSON.parse(
         fileSystem.readFileSync(path.join(claimDirectory(), name), "utf8"),
@@ -256,6 +313,50 @@ function readClaim(claimId, fileSystem = fs) {
   return null;
 }
 
+async function publishClaims(
+  {
+    command,
+    holdMs,
+    now = Date.now,
+    primaryClaimId,
+    state,
+    taskClaim,
+    token,
+  },
+  fileSystem = fs,
+  lockPublication,
+) {
+  const lock =
+    lockPublication ??
+    (fileSystem === fs
+      ? withClaimPublicationLock
+      : async (callback) => callback());
+
+  return lock(async () => {
+    const wallNowMs = now();
+    const existingStarts = [
+      taskClaim ? readClaim(taskClaim, fileSystem)?.startedAtMs : null,
+      readClaim(primaryClaimId, fileSystem)?.startedAtMs,
+    ].filter(Number.isFinite);
+    const startedAtMs = Math.max(
+      wallNowMs,
+      existingStarts.length > 0 ? Math.max(...existingStarts) + 1 : 0,
+    );
+    const activeUntilMs =
+      wallNowMs + (command === "flash" ? holdMs : 5_000);
+
+    if (taskClaim) {
+      writeClaim(taskClaim, token, fileSystem, startedAtMs, { activeUntilMs });
+    }
+    writeClaim(primaryClaimId, token, fileSystem, startedAtMs, {
+      activeUntilMs,
+      state,
+    });
+
+    return { activeUntilMs, startedAtMs };
+  });
+}
+
 function ownsClaim(claimId, token, fileSystem = fs) {
   return readClaim(claimId, fileSystem)?.token === token;
 }
@@ -265,7 +366,17 @@ function slotClaimId(slot) {
 }
 
 function taskClaimId(target) {
+  if (target?.zone === "ambient") return null;
   return target?.source === "explicit" ? null : claimIdForTarget(target);
+}
+
+function ambientTarget() {
+  return {
+    zone: "ambient",
+    source: "ambient",
+    id: "outer-ring",
+    label: "Codex Micro outer ambient ring",
+  };
 }
 
 function stateFromSlotClaim(claim, slot) {
@@ -286,38 +397,56 @@ function stateFromSlotClaim(claim, slot) {
   }
 }
 
+function stateFromAmbientClaim(claim) {
+  const state = claim?.state;
+  if (!state || typeof state !== "object" || Array.isArray(state)) return null;
+  try {
+    return createAmbientLightingConfig({
+      color: state.ambient?.c,
+      brightness: state.ambient?.b,
+      effect: state.ambient?.e,
+      speed: state.ambient?.s,
+    });
+  } catch {
+    return null;
+  }
+}
+
 const sleep = (milliseconds) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-async function writeState(state, Device = CodexMicroHid) {
+async function withConnectedDevice(callback, Device = CodexMicroHid) {
   const device = new Device();
   try {
     await device.connect();
-    return await device.setThread(state);
+    return await callback(device);
   } finally {
     await device.close();
   }
 }
 
-async function applyClaimedState(
+async function writeState(state, Device = CodexMicroHid) {
+  return withConnectedDevice((device) => device.setThread(state), Device);
+}
+
+async function applyClaimedLightingState(
   device,
-  { slot, token, state },
+  { claimId, token, state, write, repair },
   fileSystem = fs,
 ) {
-  const claimId = slotClaimId(slot);
   const before = readClaim(claimId, fileSystem);
   if (before?.token !== token) return { owned: false, applied: false };
 
   let appliedToken = token;
   let appliedState = state;
   for (let attempt = 0; attempt < 16; attempt += 1) {
-    await device.setThread(appliedState);
+    await write(device, appliedState);
     const after = readClaim(claimId, fileSystem);
     if (after?.token === appliedToken) {
       return { owned: appliedToken === token, applied: true, appliedToken };
     }
 
-    const repairState = stateFromSlotClaim(after, slot);
+    const repairState = repair(after);
     if (!after?.token || !repairState) {
       return { owned: false, applied: true, appliedToken };
     }
@@ -328,23 +457,71 @@ async function applyClaimedState(
   return { owned: appliedToken === token, applied: true, appliedToken };
 }
 
+async function applyClaimedState(
+  device,
+  { slot, token, state },
+  fileSystem = fs,
+) {
+  return applyClaimedLightingState(
+    device,
+    {
+      claimId: slotClaimId(slot),
+      token,
+      state,
+      write: (connectedDevice, nextState) =>
+        connectedDevice.setThread(nextState),
+      repair: (claim) => stateFromSlotClaim(claim, slot),
+    },
+    fileSystem,
+  );
+}
+
+async function applyClaimedAmbientState(
+  device,
+  { token, state },
+  fileSystem = fs,
+) {
+  return applyClaimedLightingState(
+    device,
+    {
+      claimId: "ambient",
+      token,
+      state,
+      write: (connectedDevice, nextState) =>
+        connectedDevice.setLightingConfig(nextState),
+      repair: stateFromAmbientClaim,
+    },
+    fileSystem,
+  );
+}
+
 async function writeClaimedState(
   claimedState,
   Device = CodexMicroHid,
   fileSystem = fs,
 ) {
-  const device = new Device();
-  try {
-    await device.connect();
-    return await applyClaimedState(device, claimedState, fileSystem);
-  } finally {
-    await device.close();
-  }
+  return withConnectedDevice(
+    (device) => applyClaimedState(device, claimedState, fileSystem),
+    Device,
+  );
+}
+
+async function writeClaimedAmbientState(
+  claimedState,
+  Device = CodexMicroHid,
+  fileSystem = fs,
+) {
+  return withConnectedDevice(
+    (device) => applyClaimedAmbientState(device, claimedState, fileSystem),
+    Device,
+  );
 }
 
 async function holdState(
   {
+    activeUntilMs,
     holdMs = 0,
+    zone = "agent",
     slot,
     state,
     target,
@@ -363,19 +540,42 @@ async function holdState(
   let currentSlot = slot;
   let currentState = state;
   let device = null;
+  const ambient = zone === "ambient";
+  const primaryClaimId = ambient ? "ambient" : slotClaimId(currentSlot);
+  const deadline = Number.isFinite(activeUntilMs)
+    ? activeUntilMs
+    : now() + holdMs;
 
   try {
+    if (holdMs <= 0 || now() >= deadline) {
+      const outcome = { active: false, reason: "expired" };
+      if (onReady) await onReady(outcome);
+      return outcome;
+    }
     if (
-      holdMs <= 0 ||
       (taskClaim && !ownsClaim(taskClaim, token, fileSystem)) ||
-      !ownsClaim(slotClaimId(currentSlot), token, fileSystem)
+      !ownsClaim(primaryClaimId, token, fileSystem)
     ) {
-      return;
+      const outcome = { active: false, reason: "superseded" };
+      if (onReady) await onReady(outcome);
+      return outcome;
     }
     device = new Device();
     await device.connect();
-    const deadline = now() + holdMs;
-    if (onReady) await onReady();
+    if (now() >= deadline) {
+      const outcome = { active: false, reason: "expired" };
+      if (onReady) await onReady(outcome);
+      return outcome;
+    }
+    if (
+      (taskClaim && !ownsClaim(taskClaim, token, fileSystem)) ||
+      !ownsClaim(primaryClaimId, token, fileSystem)
+    ) {
+      const outcome = { active: false, reason: "superseded" };
+      if (onReady) await onReady(outcome);
+      return outcome;
+    }
+    if (onReady) await onReady({ active: true, reason: null });
 
     while (now() < deadline) {
       await wait(Math.min(intervalMs, Math.max(0, deadline - now())));
@@ -386,7 +586,7 @@ async function holdState(
         break;
       }
 
-      if (target?.source !== "explicit" && target?.threadId) {
+      if (!ambient && target?.source !== "explicit" && target?.threadId) {
         let refreshedTarget;
         try {
           refreshedTarget = resolveSlot({
@@ -407,21 +607,23 @@ async function holdState(
         if (refreshedTarget.slot !== currentSlot) break;
       }
 
-      if (!ownsClaim(slotClaimId(currentSlot), token, fileSystem)) break;
-
-      if (
-        (taskClaim && !ownsClaim(taskClaim, token, fileSystem)) ||
-        !ownsClaim(slotClaimId(currentSlot), token, fileSystem)
-      ) {
+      if (taskClaim && !ownsClaim(taskClaim, token, fileSystem)) {
         break;
       }
-      const applied = await applyClaimedState(
-        device,
-        { slot: currentSlot, token, state: currentState },
-        fileSystem,
-      );
+      const applied = ambient
+        ? await applyClaimedAmbientState(
+            device,
+            { token, state: currentState },
+            fileSystem,
+          )
+        : await applyClaimedState(
+            device,
+            { slot: currentSlot, token, state: currentState },
+            fileSystem,
+          );
       if (!applied.owned) break;
     }
+    return { active: true, reason: null };
   } finally {
     if (device) await device.close();
   }
@@ -439,43 +641,91 @@ function decodeWorkerPayload(value) {
     throw new Error("Invalid background worker payload");
   }
 
+  const declaredZone = payload?.zone;
+  const targetZone = payload?.target?.zone;
+  for (const zone of [declaredZone, targetZone]) {
+    if (zone !== undefined && zone !== "agent" && zone !== "ambient") {
+      throw new Error("Invalid background worker zone");
+    }
+  }
   if (
-    !Number.isInteger(payload?.slot) ||
-    payload.slot < 1 ||
-    payload.slot > 6 ||
-    typeof payload.token !== "string" ||
-    payload.token.length < 16
+    declaredZone !== undefined &&
+    targetZone !== undefined &&
+    declaredZone !== targetZone
+  ) {
+    throw new Error("Background worker zone does not match its target");
+  }
+  const zone = declaredZone ?? targetZone ?? "agent";
+  if (typeof payload?.token !== "string" || payload.token.length < 16) {
+    throw new Error("Invalid background worker target");
+  }
+  const targetSlot = payload?.target?.slot;
+  if (
+    payload.slot !== undefined &&
+    targetSlot !== undefined &&
+    payload.slot !== targetSlot
+  ) {
+    throw new Error("Background worker slot does not match its target");
+  }
+  const slot = targetSlot ?? payload.slot;
+  if (zone === "ambient" && slot !== undefined) {
+    throw new Error("An ambient worker cannot target an Agent slot");
+  }
+  if (
+    zone === "agent" &&
+    (!Number.isInteger(slot) || slot < 1 || slot > 6)
   ) {
     throw new Error("Invalid background worker target");
   }
 
-  const target = payload.target ?? {
-    slot: payload.slot,
-    zeroBasedSlot: payload.slot - 1,
-    threadId: null,
-    source: "explicit",
-    assignmentKey: null,
-  };
+  const target =
+    zone === "ambient"
+      ? ambientTarget()
+      : payload.target
+        ? { ...payload.target, zone: "agent", slot, zeroBasedSlot: slot - 1 }
+        : {
+            zone: "agent",
+            slot,
+            zeroBasedSlot: slot - 1,
+            threadId: null,
+            source: "explicit",
+            assignmentKey: null,
+          };
+
+  if (
+    payload?.target?.zeroBasedSlot !== undefined &&
+    payload.target.zeroBasedSlot !== slot - 1
+  ) {
+    throw new Error("Invalid background worker target");
+  }
 
   return {
-    activeUntilMs: finiteNumber(
-      payload.activeUntilMs,
-      "worker deadline",
-      Date.now(),
-    ),
-    slot: payload.slot,
+    activeUntilMs:
+      payload.activeUntilMs === undefined
+        ? null
+        : finiteNumber(payload.activeUntilMs, "worker deadline", Date.now()),
+    slot: target.slot,
+    zone: target.zone,
     target,
     taskClaim: taskClaimId(target),
     token: payload.token,
     holdMs: finiteNumber(payload.holdMs, "worker hold", 0),
     intervalMs: finiteNumber(payload.intervalMs, "worker interval", 1_000),
-    state: createThreadState({
-      slot: payload.slot - 1,
-      color: payload.color,
-      brightness: payload.brightness,
-      effect: payload.effect,
-      speed: payload.speed,
-    }),
+    state:
+      target.zone === "ambient"
+        ? createAmbientLightingConfig({
+            color: payload.color,
+            brightness: payload.brightness,
+            effect: payload.effect,
+            speed: payload.speed,
+          })
+        : createThreadState({
+            slot: target.slot - 1,
+            color: payload.color,
+            brightness: payload.brightness,
+            effect: payload.effect,
+            speed: payload.speed,
+          }),
   };
 }
 
@@ -541,23 +791,29 @@ function spawnWorker(payload, spawn = childProcess.spawn) {
       child.removeListener("error", fail);
       child.removeAllListeners("exit");
       child.unref();
-      resolve(child.pid);
+      resolve({
+        active: message.active !== false,
+        pid: child.pid,
+        reason: message.reason ?? null,
+      });
     });
   });
 }
 
 function publicResult({ command, target, state = null, normalized = null }) {
+  const zone = target?.zone ?? "agent";
+  const lightingState = zone === "ambient" ? state?.ambient : state;
   return {
     ok: true,
     command,
     target,
     lighting: state
       ? {
-          color: `#${state.c.toString(16).padStart(6, "0").toUpperCase()}`,
+          color: `#${lightingState.c.toString(16).padStart(6, "0").toUpperCase()}`,
           effect: command === "clear" ? "off" : normalized?.effect,
-          effectCode: state.e,
-          brightness: state.b,
-          speed: state.s,
+          effectCode: lightingState.e,
+          brightness: lightingState.b,
+          speed: lightingState.s,
         }
       : null,
     holdSeconds:
@@ -567,30 +823,64 @@ function publicResult({ command, target, state = null, normalized = null }) {
 
 async function execute(command, rawOptions, dependencies = {}) {
   const normalized = normalizeOptions(rawOptions);
-  const target = resolveAgentSlot(
-    {
-      slot: normalized.slot,
-      threadId: normalized.threadId,
-      env: dependencies.env ?? process.env,
-    },
-    dependencies.resolverDependencies,
-  );
+  if (normalized.zone === "ambient" && command === "resolve") {
+    throw new Error(
+      "resolve only applies to Agent keys; the ambient ring needs no task or slot resolution",
+    );
+  }
+  if (
+    normalized.zone === "ambient" &&
+    (normalized.slot !== undefined || normalized.threadId !== undefined)
+  ) {
+    throw new Error("--zone ambient does not accept --slot or --thread-id");
+  }
+  if (
+    normalized.zone === "agent" &&
+    command !== "clear" &&
+    isSpatialEffect(normalized.effect)
+  ) {
+    throw new Error(
+      `The ${normalized.effect} effect is not supported on an individual Agent key; use --zone ambient`,
+    );
+  }
+
+  const target =
+    normalized.zone === "ambient"
+      ? ambientTarget()
+      : {
+          ...resolveAgentSlot(
+            {
+              slot: normalized.slot,
+              threadId: normalized.threadId,
+              env: dependencies.env ?? process.env,
+            },
+            dependencies.resolverDependencies,
+          ),
+          zone: "agent",
+        };
 
   if (command === "resolve") {
     const result = publicResult({ command, target });
     return normalized.dryRun ? { ...result, dryRun: true } : result;
   }
 
-  const state =
-    command === "clear"
-      ? createOffThreadState(target.zeroBasedSlot)
-      : createThreadState({
-          slot: target.zeroBasedSlot,
-          color: normalized.color,
-          brightness: normalized.brightness,
-          effect: normalized.effect,
-          speed: normalized.speed,
-        });
+  const ambient = normalized.zone === "ambient";
+  let state;
+  if (command === "clear") {
+    state = ambient
+      ? createOffAmbientLightingConfig()
+      : createOffThreadState(target.zeroBasedSlot);
+  } else {
+    const lighting = {
+      color: normalized.color,
+      brightness: normalized.brightness,
+      effect: normalized.effect,
+      speed: normalized.speed,
+    };
+    state = ambient
+      ? createAmbientLightingConfig(lighting)
+      : createThreadState({ slot: target.zeroBasedSlot, ...lighting });
+  }
   const result = publicResult({ command, target, state, normalized });
   if (normalized.dryRun) return { ...result, dryRun: true };
 
@@ -599,58 +889,41 @@ async function execute(command, rawOptions, dependencies = {}) {
   const token = crypto.randomUUID();
   const now = dependencies.now ?? Date.now;
   const taskClaim = taskClaimId(target);
-  const wallNowMs = now();
-  const existingStarts = [
-    taskClaim ? readClaim(taskClaim, fileSystem)?.startedAtMs : null,
-    readClaim(slotClaimId(target.slot), fileSystem)?.startedAtMs,
-  ].filter(Number.isFinite);
-  const startedAtMs = Math.max(
-    wallNowMs,
-    existingStarts.length > 0 ? Math.max(...existingStarts) + 1 : 0,
-  );
-  const activeUntilMs =
-    wallNowMs + (command === "flash" ? normalized.holdMs : 5_000);
-  if (taskClaim) {
-    writeClaim(taskClaim, token, fileSystem, startedAtMs, { activeUntilMs });
-  }
-  writeClaim(slotClaimId(target.slot), token, fileSystem, startedAtMs, {
-    activeUntilMs,
-    state,
-  });
-
-  if (command === "clear" || command === "set") {
-    const applied = await writeClaimedState(
-      { slot: target.slot, token, state },
-      Device,
-      fileSystem,
-    );
-    return applied.owned
-      ? result
-      : {
-          ...result,
-          superseded: true,
-          note: "A newer command for this Agent key took precedence.",
-        };
-  }
-
-  const initial = await writeClaimedState(
-    { slot: target.slot, token, state },
-    Device,
+  const primaryClaimId = ambient ? "ambient" : slotClaimId(target.slot);
+  const { activeUntilMs } = await publishClaims(
+    {
+      command,
+      holdMs: normalized.holdMs,
+      now,
+      primaryClaimId,
+      state,
+      taskClaim,
+      token,
+    },
     fileSystem,
+    dependencies.withClaimPublicationLock,
   );
+
+  const writeClaimed = ambient
+    ? writeClaimedAmbientState
+    : writeClaimedState;
+  const claimedState = ambient
+    ? { token, state }
+    : { slot: target.slot, token, state };
+  const initial = await writeClaimed(claimedState, Device, fileSystem);
   if (!initial.owned) {
     return {
       ...result,
       superseded: true,
-      note: "A newer command for this Agent key took precedence.",
+      note: `A newer command for this ${ambient ? "ambient ring" : "Agent key"} took precedence.`,
     };
   }
-  if (normalized.holdMs === 0) {
+  if (command !== "flash" || normalized.holdMs === 0) {
     return result;
   }
 
   const workerPayload = {
-    slot: target.slot,
+    zone: normalized.zone,
     activeUntilMs,
     target,
     token,
@@ -663,7 +936,7 @@ async function execute(command, rawOptions, dependencies = {}) {
   };
 
   if (normalized.foreground) {
-    await holdState(
+    const hold = await holdState(
       decodeWorkerPayload(encodeWorkerPayload(workerPayload)),
       {
         Device,
@@ -673,13 +946,43 @@ async function execute(command, rawOptions, dependencies = {}) {
         sleep: dependencies.sleep,
       },
     );
+    if (!hold.active && hold.reason === "expired") {
+      return {
+        ...result,
+        expired: true,
+        foreground: true,
+        note: "The initial light was applied, but its hold expired before the helper became ready.",
+      };
+    }
+    if (!hold.active) {
+      return {
+        ...result,
+        foreground: true,
+        superseded: true,
+        note: `A newer command for this ${ambient ? "ambient ring" : "Agent key"} took precedence before the helper started.`,
+      };
+    }
     return { ...result, foreground: true };
   }
 
-  const pid = await spawnWorker(workerPayload, dependencies.spawn);
+  const worker = await spawnWorker(workerPayload, dependencies.spawn);
+  if (!worker.active && worker.reason === "expired") {
+    return {
+      ...result,
+      expired: true,
+      note: "The initial light was applied, but its hold expired before the helper became ready.",
+    };
+  }
+  if (!worker.active) {
+    return {
+      ...result,
+      superseded: true,
+      note: `A newer command for this ${ambient ? "ambient ring" : "Agent key"} took precedence before the helper started.`,
+    };
+  }
   return {
     ...result,
-    backgroundPid: pid,
+    backgroundPid: worker.pid,
     note: "The helper will stop reasserting after the hold; the next Codex lighting update regains control.",
   };
 }
@@ -688,9 +991,9 @@ async function main(argv = process.argv.slice(2)) {
   if (argv[0] === "__worker") {
     const payload = decodeWorkerPayload(argv[1] ?? "");
     await holdState(payload, {
-      onReady: async () => {
+      onReady: async ({ active, reason }) => {
         if (typeof process.send === "function") {
-          process.send({ type: "ready" });
+          process.send({ type: "ready", active, reason });
           process.disconnect();
         }
       },
@@ -717,6 +1020,8 @@ if (require.main === module) {
 
 module.exports = {
   NAMED_COLORS,
+  ambientTarget,
+  applyClaimedAmbientState,
   applyClaimedState,
   claimIdForTarget,
   claimPathForId,
@@ -729,10 +1034,12 @@ module.exports = {
   normalizeOptions,
   ownsClaim,
   parseArguments,
+  publishClaims,
   readClaim,
   resolveColor,
   spawnWorker,
   slotClaimId,
   writeClaim,
   writeState,
+  withClaimPublicationLock,
 };

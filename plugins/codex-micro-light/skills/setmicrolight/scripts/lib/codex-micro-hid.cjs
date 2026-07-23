@@ -23,6 +23,24 @@ const EFFECTS = Object.freeze({
   gradient: 5,
   "shallow-breath": 6,
 });
+const AGENT_EFFECT_NAMES = Object.freeze([
+  "solid",
+  "breath",
+  "shallow-breath",
+  "rainbow",
+]);
+const AMBIENT_EFFECT_NAMES = Object.freeze([
+  "solid",
+  "snake",
+  "rainbow",
+  "breath",
+  "gradient",
+  "shallow-breath",
+]);
+const SPATIAL_EFFECT_CODES = Object.freeze([
+  EFFECTS.snake,
+  EFFECTS.gradient,
+]);
 
 const DARWIN_ARCHITECTURE = process.arch === "x64" ? "x64" : "arm64";
 const NATIVE_HID_CANDIDATES = ["input.app", "Input.app"].map(
@@ -91,6 +109,58 @@ function normalizeEffect(value) {
   throw new Error(`unknown effect: ${value}`);
 }
 
+function isSpatialEffect(value) {
+  return SPATIAL_EFFECT_CODES.includes(normalizeEffect(value));
+}
+
+function normalizeAgentEffect(value) {
+  const effect = normalizeEffect(value);
+  if (isSpatialEffect(effect)) {
+    throw new Error(
+      `${String(value)} is a spatial effect; use --zone ambient`,
+    );
+  }
+  return effect;
+}
+
+function createLightingSide({
+  color = 0x00ff4c,
+  brightness = 1,
+  effect = "breath",
+  speed = 0.4,
+} = {}) {
+  return {
+    e: normalizeEffect(effect),
+    b: validateUnitInterval(Number(brightness), "brightness"),
+    s: validateUnitInterval(Number(speed), "speed"),
+    m: 0,
+    c: parseColor(color),
+  };
+}
+
+function createOffLightingSide() {
+  return createLightingSide({
+    color: 0,
+    brightness: 0,
+    effect: "off",
+    speed: 0,
+  });
+}
+
+function createAmbientLightingConfig(options = {}) {
+  return {
+    keys: createOffLightingSide(),
+    ambient: createLightingSide(options),
+  };
+}
+
+function createOffAmbientLightingConfig() {
+  return {
+    keys: createOffLightingSide(),
+    ambient: createOffLightingSide(),
+  };
+}
+
 function createThreadState({
   slot,
   color = 0x00ff4c,
@@ -108,7 +178,7 @@ function createThreadState({
     id: slot,
     c: parseColor(color),
     b: validateUnitInterval(Number(brightness), "brightness"),
-    e: normalizeEffect(effect),
+    e: normalizeAgentEffect(effect),
     s: validateUnitInterval(Number(speed), "speed"),
     sk: syncKeys ? 1 : 0,
     sa: syncAmbient ? 1 : 0,
@@ -318,14 +388,26 @@ class CodexMicroHid {
   setThread(state) {
     return this.call("v.oai.thstatus", [state]);
   }
+
+  setLightingConfig(config) {
+    return this.call("v.oai.rgbcfg", config);
+  }
 }
 
 module.exports = {
+  AGENT_EFFECT_NAMES,
+  AMBIENT_EFFECT_NAMES,
   CodexMicroHid,
   EFFECTS,
+  SPATIAL_EFFECT_CODES,
+  createAmbientLightingConfig,
+  createLightingSide,
+  createOffAmbientLightingConfig,
   createOffThreadState,
+  createOffLightingSide,
   createThreadState,
   findNativeHidBinding,
   frameRpcRequest,
+  isSpatialEffect,
   parseColor,
 };

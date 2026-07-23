@@ -5,15 +5,21 @@ const { EventEmitter } = require("node:events");
 const test = require("node:test");
 
 const {
+  applyClaimedAmbientState,
   applyClaimedState,
   claimIdForTarget,
   decodeWorkerPayload,
+  encodeWorkerPayload,
   execute,
+  helpText,
   holdState,
   parseArguments,
+  publishClaims,
   readClaim,
   resolveColor,
+  spawnWorker,
   writeClaim,
+  withClaimPublicationLock,
 } = require("../plugins/codex-micro-light/skills/setmicrolight/scripts/set-micro-light.cjs");
 
 function fakeFileSystem() {
@@ -62,6 +68,11 @@ function fakeDeviceClass(log) {
       return { result: { ok: 1 } };
     }
 
+    async setLightingConfig(config) {
+      log.push({ type: "setLightingConfig", config });
+      return { result: { ok: 1 } };
+    }
+
     async close() {
       log.push({ type: "close" });
     }
@@ -93,6 +104,44 @@ test("accepts explicit commands and rejects duplicate color input", () => {
   );
 });
 
+test("help separates Agent-key effects from ambient-only spatial effects", () => {
+  const help = helpText();
+  assert.match(
+    help,
+    /Agent-key effects:\n  solid, breath, shallow-breath, rainbow/,
+  );
+  assert.match(
+    help,
+    /Ambient-ring effects:\n  solid, snake, rainbow, breath, gradient, shallow-breath/,
+  );
+});
+
+test("parses the ambient zone and rejects invalid zones before hardware access", async () => {
+  assert.deepEqual(
+    parseArguments(["flash", "cyan", "--zone", "ambient", "--effect", "snake"]),
+    {
+      command: "flash",
+      options: { color: "cyan", zone: "ambient", effect: "snake" },
+    },
+  );
+
+  await assert.rejects(
+    execute(
+      "flash",
+      { zone: "keyboard", "dry-run": true },
+      {
+        Device: class {
+          constructor() {
+            throw new Error("HID should not open");
+          }
+        },
+        env: {},
+      },
+    ),
+    /--zone must be agent or ambient/,
+  );
+});
+
 test("maps named colors and preserves arbitrary RGB values", () => {
   assert.equal(resolveColor("green"), 0x00ff4c);
   assert.equal(resolveColor("purple"), 0xff00ff);
@@ -119,6 +168,55 @@ test("dry run resolves a physical slot without opening HID", async () => {
   assert.equal(result.lighting.color, "#00D7FF");
 });
 
+test("ambient dry run bypasses Agent-key resolution and returns a clear target", async () => {
+  const result = await execute(
+    "flash",
+    { zone: "ambient", color: "purple", "dry-run": true },
+    {
+      Device: class {
+        constructor() {
+          throw new Error("HID should not open");
+        }
+      },
+      env: {},
+    },
+  );
+
+  assert.equal(result.dryRun, true);
+  assert.deepEqual(result.target, {
+    zone: "ambient",
+    source: "ambient",
+    id: "outer-ring",
+    label: "Codex Micro outer ambient ring",
+  });
+  assert.deepEqual(result.lighting, {
+    color: "#FF00FF",
+    effect: "snake",
+    effectCode: 2,
+    brightness: 1,
+    speed: 0.4,
+  });
+});
+
+test("ambient targeting rejects task selectors and resolve", async () => {
+  await assert.rejects(
+    execute("flash", { zone: "ambient", slot: "2", "dry-run": true }),
+    /does not accept --slot or --thread-id/,
+  );
+  await assert.rejects(
+    execute("set", {
+      zone: "ambient",
+      "thread-id": "thread-one",
+      "dry-run": true,
+    }),
+    /does not accept --slot or --thread-id/,
+  );
+  await assert.rejects(
+    execute("resolve", { zone: "ambient", "dry-run": true }),
+    /resolve only applies to Agent keys/,
+  );
+});
+
 test("set writes one partial Agent-key state", async () => {
   const log = [];
   const result = await execute(
@@ -136,6 +234,35 @@ test("set writes one partial Agent-key state", async () => {
     },
     { type: "close" },
   ]);
+});
+
+test("ambient set writes one exact device lighting configuration", async () => {
+  const log = [];
+  const result = await execute(
+    "set",
+    {
+      zone: "ambient",
+      color: "cyan",
+      effect: "gradient",
+      brightness: "0.75",
+      speed: "0.6",
+    },
+    { Device: fakeDeviceClass(log), env: {}, fs: fakeFileSystem() },
+  );
+
+  assert.equal(result.target.zone, "ambient");
+  assert.deepEqual(log, [
+    { type: "connect" },
+    {
+      type: "setLightingConfig",
+      config: {
+        keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+        ambient: { e: 5, b: 0.75, s: 0.6, m: 0, c: 0x00d7ff },
+      },
+    },
+    { type: "close" },
+  ]);
+  assert.equal(log.some((entry) => entry.type === "setThread"), false);
 });
 
 test("flash writes immediately and starts a validated detached hold", async () => {
@@ -172,11 +299,297 @@ test("flash writes immediately and starts a validated detached hold", async () =
   assert.deepEqual(spawnCall[2].stdio, ["ignore", "ignore", "ignore", "ipc"]);
   assert.equal(spawnCall[1][1], "__worker");
 
+  const rawWorker = JSON.parse(
+    Buffer.from(spawnCall[1][2], "base64url").toString("utf8"),
+  );
+  assert.equal(rawWorker.slot, undefined);
+  assert.equal(rawWorker.target.slot, 4);
+
   const worker = decodeWorkerPayload(spawnCall[1][2]);
   assert.equal(worker.slot, 4);
   assert.equal(worker.holdMs, 12_000);
   assert.equal(worker.state.c, 0xffd60a);
   assert.equal(worker.state.id, 3);
+});
+
+test("ambient flash worker round-trips its zone without an Agent slot", async () => {
+  const log = [];
+  const fileSystem = fakeFileSystem();
+  let spawnCall;
+  const result = await execute(
+    "flash",
+    {
+      zone: "ambient",
+      color: "orange",
+      effect: "snake",
+      "hold-seconds": "12",
+    },
+    {
+      Device: fakeDeviceClass(log),
+      env: {},
+      fs: fileSystem,
+      spawn(...args) {
+        spawnCall = args;
+        const child = new EventEmitter();
+        child.pid = 8765;
+        child.kill = () => {};
+        child.unref = () => {};
+        setImmediate(() => child.emit("message", { type: "ready" }));
+        return child;
+      },
+    },
+  );
+
+  assert.equal(result.backgroundPid, 8765);
+  assert.equal(log.filter((entry) => entry.type === "setLightingConfig").length, 1);
+  const worker = decodeWorkerPayload(spawnCall[1][2]);
+  assert.equal(worker.zone, "ambient");
+  assert.equal(worker.slot, undefined);
+  assert.equal(worker.taskClaim, null);
+  assert.equal(worker.holdMs, 12_000);
+  assert.deepEqual(worker.state, {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0xff6d00 },
+  });
+});
+
+test("an ambient foreground hold reasserts only while it owns the ring claim", async () => {
+  const log = [];
+  const fileSystem = fakeFileSystem();
+  const token = "1234567890abcdef";
+  const replacementToken = "fedcba0987654321";
+  const state = {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0xff6d00 },
+  };
+  writeClaim("ambient", token, fileSystem, 1, { state });
+  let currentTime = 0;
+
+  await holdState(
+    {
+      zone: "ambient",
+      target: {
+        zone: "ambient",
+        source: "ambient",
+        id: "outer-ring",
+      },
+      taskClaim: null,
+      token,
+      holdMs: 1_000,
+      intervalMs: 250,
+      state,
+    },
+    {
+      Device: fakeDeviceClass(log),
+      fs: fileSystem,
+      now: () => currentTime,
+      sleep: async (milliseconds) => {
+        currentTime += milliseconds;
+        if (currentTime === 500) {
+          writeClaim("ambient", replacementToken, fileSystem, 2, {
+            state: {
+              keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+              ambient: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+            },
+          });
+        }
+      },
+      resolveAgentSlot: () => {
+        throw new Error("ambient holds must not resolve an Agent slot");
+      },
+    },
+  );
+
+  assert.equal(log.filter((entry) => entry.type === "setLightingConfig").length, 1);
+  assert.equal(log.filter((entry) => entry.type === "setThread").length, 0);
+  assert.equal(readClaim("ambient", fileSystem).token, replacementToken);
+});
+
+test("old worker payloads without a zone still decode as Agent-key holds", () => {
+  const worker = decodeWorkerPayload(
+    encodeWorkerPayload({
+      slot: 3,
+      token: "1234567890abcdef",
+      holdMs: 1_000,
+      intervalMs: 250,
+      color: 0x00ff4c,
+      brightness: 1,
+      effect: "breath",
+      speed: 0.4,
+    }),
+  );
+
+  assert.equal(worker.zone, "agent");
+  assert.equal(worker.slot, 3);
+  assert.equal(worker.state.id, 2);
+});
+
+test("old task-backed worker payloads preserve task identity without a zone", () => {
+  const target = {
+    slot: 2,
+    zeroBasedSlot: 1,
+    threadId: "thread-one",
+    source: "recent",
+    assignmentKey: null,
+  };
+  const worker = decodeWorkerPayload(
+    encodeWorkerPayload({
+      slot: 2,
+      target,
+      token: "1234567890abcdef",
+      holdMs: 1_000,
+      intervalMs: 250,
+      color: 0x00ff4c,
+      brightness: 1,
+      effect: "breath",
+      speed: 0.4,
+    }),
+  );
+
+  assert.equal(worker.zone, "agent");
+  assert.equal(worker.slot, 2);
+  assert.equal(worker.target.threadId, "thread-one");
+  assert.equal(worker.target.source, "recent");
+  assert.equal(worker.taskClaim, claimIdForTarget(target));
+});
+
+test("worker decoding rejects contradictory target fields", () => {
+  const common = {
+    token: "1234567890abcdef",
+    holdMs: 1_000,
+    intervalMs: 250,
+    color: 0x00ff4c,
+    brightness: 1,
+    effect: "breath",
+    speed: 0.4,
+  };
+
+  assert.throws(
+    () =>
+      decodeWorkerPayload(
+        encodeWorkerPayload({
+          ...common,
+          zone: "agent",
+          slot: 2,
+          target: { zone: "agent", slot: 3, source: "explicit" },
+        }),
+      ),
+    /slot does not match its target/,
+  );
+  assert.throws(
+    () =>
+      decodeWorkerPayload(
+        encodeWorkerPayload({
+          ...common,
+          zone: "ambient",
+          target: { zone: "agent", slot: 1, source: "explicit" },
+        }),
+      ),
+    /zone does not match its target/,
+  );
+  assert.throws(
+    () =>
+      decodeWorkerPayload(
+        encodeWorkerPayload({
+          ...common,
+          zone: "agent",
+          target: {
+            zone: "agent",
+            slot: 2,
+            zeroBasedSlot: 4,
+            source: "explicit",
+          },
+        }),
+      ),
+    /Invalid background worker target/,
+  );
+});
+
+test("claim publication bounds retained immutable generations", () => {
+  const fileSystem = fakeFileSystem();
+  for (let generation = 1; generation <= 20; generation += 1) {
+    writeClaim(
+      "ambient",
+      `generation-token-${generation}`,
+      fileSystem,
+      generation,
+      { state: { generation } },
+    );
+  }
+
+  const retainedClaims = [...fileSystem.files.keys()].filter((filePath) =>
+    filePath.endsWith(".json"),
+  );
+  assert.equal(retainedClaims.length, 8);
+  assert.equal(readClaim("ambient", fileSystem).token, "generation-token-20");
+});
+
+test("claim pruning failure does not undo a published generation", () => {
+  const fileSystem = fakeFileSystem();
+  for (let generation = 1; generation <= 8; generation += 1) {
+    writeClaim(
+      "ambient",
+      `generation-token-${generation}`,
+      fileSystem,
+      generation,
+    );
+  }
+  fileSystem.unlinkSync = () => {
+    const error = new Error("cleanup denied");
+    error.code = "EACCES";
+    throw error;
+  };
+
+  assert.doesNotThrow(() =>
+    writeClaim("ambient", "latest-generation", fileSystem, 9),
+  );
+  assert.equal(readClaim("ambient", fileSystem).token, "latest-generation");
+});
+
+test("serialized publication gives same-millisecond commands unique generations", async () => {
+  const fileSystem = fakeFileSystem();
+  const common = {
+    command: "set",
+    holdMs: 0,
+    now: () => 100,
+    primaryClaimId: "ambient",
+    state: {
+      keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+      ambient: { e: 1, b: 1, s: 0.4, m: 0, c: 0x00ff4c },
+    },
+    taskClaim: null,
+  };
+  const lockImmediately = async (callback) => callback();
+
+  const first = await publishClaims(
+    { ...common, token: "first-publication" },
+    fileSystem,
+    lockImmediately,
+  );
+  const second = await publishClaims(
+    { ...common, token: "later-publication" },
+    fileSystem,
+    lockImmediately,
+  );
+
+  assert.equal(first.startedAtMs, 100);
+  assert.equal(second.startedAtMs, 101);
+  assert.equal(readClaim("ambient", fileSystem).token, "later-publication");
+});
+
+test("a post-commit publication-lock cleanup error does not hide success", async () => {
+  const result = await withClaimPublicationLock(
+    async () => "published",
+    {
+      async acquireLock() {
+        return async () => {
+          throw new Error("lock helper cleanup failed");
+        };
+      },
+    },
+  );
+
+  assert.equal(result, "published");
 });
 
 test("clear invalidates a previous hold and sends only an off state", async () => {
@@ -200,6 +613,33 @@ test("clear invalidates a previous hold and sends only an off state", async () =
     sk: 0,
     sa: 0,
   });
+});
+
+test("ambient clear supersedes its hold and sends the full off configuration", async () => {
+  const log = [];
+  const fileSystem = fakeFileSystem();
+  writeClaim("ambient", "old-ambient-token", fileSystem, 1, {
+    state: {
+      keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+      ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0x00ff4c },
+    },
+  });
+  const result = await execute(
+    "clear",
+    { zone: "ambient" },
+    { Device: fakeDeviceClass(log), env: {}, fs: fileSystem },
+  );
+
+  assert.equal(result.command, "clear");
+  assert.equal(result.target.zone, "ambient");
+  assert.notEqual(readClaim("ambient", fileSystem).token, "old-ambient-token");
+  assert.deepEqual(
+    log.find((entry) => entry.type === "setLightingConfig").config,
+    {
+      keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+      ambient: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    },
+  );
 });
 
 test("a hold safely relinquishes when Recent mode moves its task", async () => {
@@ -393,6 +833,68 @@ test("a stale in-flight write repairs itself to the newer desired state", async 
   assert.deepEqual(writes, [oldState, newState]);
 });
 
+test("a stale ambient write repairs itself to the newest ring claim", async () => {
+  const fileSystem = fakeFileSystem();
+  const oldToken = "1234567890abcdef";
+  const newToken = "fedcba0987654321";
+  const oldState = {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0xff0033 },
+  };
+  const claimedNewState = {
+    keys: { e: 3, b: 1, s: 1, m: 99, c: 0xffffff },
+    ambient: { e: 5, b: 1, s: 0.4, m: 1, c: 0x00d7ff },
+    ignored: true,
+  };
+  const repairedNewState = {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 5, b: 1, s: 0.4, m: 0, c: 0x00d7ff },
+  };
+  writeClaim("ambient", oldToken, fileSystem, 1, { state: oldState });
+  const writes = [];
+  const device = {
+    async setLightingConfig(state) {
+      writes.push(state);
+      if (writes.length === 1) {
+        writeClaim("ambient", newToken, fileSystem, 2, {
+          state: claimedNewState,
+        });
+      }
+    },
+  };
+
+  const result = await applyClaimedAmbientState(
+    device,
+    { token: oldToken, state: oldState },
+    fileSystem,
+  );
+
+  assert.equal(result.owned, false);
+  assert.deepEqual(writes, [oldState, repairedNewState]);
+});
+
+test("ambient and Agent claims are independent", async () => {
+  const fileSystem = fakeFileSystem();
+  const log = [];
+  await execute(
+    "set",
+    { zone: "ambient", color: "purple", effect: "rainbow" },
+    { Device: fakeDeviceClass(log), env: {}, fs: fileSystem, now: () => 10 },
+  );
+  const ambientClaim = readClaim("ambient", fileSystem);
+
+  await execute(
+    "set",
+    { slot: "4", color: "green", effect: "solid" },
+    { Device: fakeDeviceClass(log), env: {}, fs: fileSystem, now: () => 11 },
+  );
+
+  assert.equal(readClaim("ambient", fileSystem).token, ambientClaim.token);
+  assert.notEqual(readClaim("slot-4", fileSystem).token, ambientClaim.token);
+  assert.equal(log.filter((entry) => entry.type === "setLightingConfig").length, 1);
+  assert.equal(log.filter((entry) => entry.type === "setThread").length, 1);
+});
+
 test("an older publication cannot overwrite a newer immutable generation", () => {
   const fileSystem = fakeFileSystem();
   const oldState = { id: 0, c: 0xff00ff, b: 1, e: 4, s: 0.4, sk: 0, sa: 0 };
@@ -511,6 +1013,185 @@ test("reports detached worker launch failure instead of false success", async ()
   assert.equal(log.filter((entry) => entry.type === "setThread").length, 1);
 });
 
+test("a helper superseded before startup reports cleanly instead of launch failure", async () => {
+  let unrefCalled = false;
+  const worker = await spawnWorker({}, () => {
+    const child = new EventEmitter();
+    child.pid = 7654;
+    child.kill = () => {};
+    child.unref = () => {
+      unrefCalled = true;
+    };
+    setImmediate(() =>
+      child.emit("message", {
+        type: "ready",
+        active: false,
+        reason: "superseded",
+      }),
+    );
+    return child;
+  });
+
+  assert.deepEqual(worker, {
+    active: false,
+    pid: 7654,
+    reason: "superseded",
+  });
+  assert.equal(unrefCalled, true);
+});
+
+test("a stale hold signals inactive readiness without opening HID", async () => {
+  let readiness;
+  await holdState(
+    {
+      zone: "ambient",
+      target: { zone: "ambient", source: "ambient" },
+      token: "1234567890abcdef",
+      holdMs: 1_000,
+      intervalMs: 250,
+      state: {
+        keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+        ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0x00ff4c },
+      },
+    },
+    {
+      fs: fakeFileSystem(),
+      Device: class {
+        constructor() {
+          throw new Error("stale workers must not open HID");
+        }
+      },
+      onReady(value) {
+        readiness = value;
+      },
+    },
+  );
+
+  assert.deepEqual(readiness, { active: false, reason: "superseded" });
+});
+
+test("a slow helper connection cannot extend the original hold deadline", async () => {
+  const fileSystem = fakeFileSystem();
+  const token = "1234567890abcdef";
+  const state = {
+    keys: { e: 0, b: 0, s: 0, m: 0, c: 0 },
+    ambient: { e: 2, b: 1, s: 0.4, m: 0, c: 0x00ff4c },
+  };
+  writeClaim("ambient", token, fileSystem, 1, { state });
+  let currentTime = 0;
+  let readiness;
+  const log = [];
+  class SlowDevice {
+    async connect() {
+      log.push("connect");
+      currentTime = 600;
+    }
+
+    async setLightingConfig() {
+      log.push("write");
+    }
+
+    async close() {
+      log.push("close");
+    }
+  }
+
+  await holdState(
+    {
+      activeUntilMs: 500,
+      zone: "ambient",
+      target: { zone: "ambient", source: "ambient" },
+      token,
+      holdMs: 500,
+      intervalMs: 250,
+      state,
+    },
+    {
+      fs: fileSystem,
+      Device: SlowDevice,
+      now: () => currentTime,
+      onReady(value) {
+        readiness = value;
+      },
+    },
+  );
+
+  assert.deepEqual(readiness, { active: false, reason: "expired" });
+  assert.deepEqual(log, ["connect", "close"]);
+});
+
+test("an expired helper does not make execute report false supersession", async () => {
+  const log = [];
+  const result = await execute(
+    "flash",
+    { slot: "1", color: "green", "hold-seconds": "1" },
+    {
+      Device: fakeDeviceClass(log),
+      env: {},
+      fs: fakeFileSystem(),
+      spawn() {
+        const child = new EventEmitter();
+        child.pid = 2468;
+        child.kill = () => {};
+        child.unref = () => {};
+        setImmediate(() =>
+          child.emit("message", {
+            type: "ready",
+            active: false,
+            reason: "expired",
+          }),
+        );
+        return child;
+      },
+    },
+  );
+
+  assert.equal(result.expired, true);
+  assert.equal(result.superseded, undefined);
+  assert.match(result.note, /hold expired/);
+});
+
+test("foreground execution reports expiry during a slow initial write", async () => {
+  const fileSystem = fakeFileSystem();
+  let currentTime = 0;
+  const log = [];
+  class SlowInitialWriteDevice {
+    async connect() {
+      log.push("connect");
+    }
+
+    async setThread() {
+      log.push("write");
+      currentTime = 600;
+    }
+
+    async close() {
+      log.push("close");
+    }
+  }
+
+  const result = await execute(
+    "flash",
+    {
+      slot: "1",
+      color: "green",
+      foreground: true,
+      "hold-seconds": "0.5",
+    },
+    {
+      Device: SlowInitialWriteDevice,
+      env: {},
+      fs: fileSystem,
+      now: () => currentTime,
+    },
+  );
+
+  assert.equal(result.expired, true);
+  assert.equal(result.superseded, undefined);
+  assert.equal(result.foreground, true);
+  assert.deepEqual(log, ["connect", "write", "close"]);
+});
+
 test("rejects unsafe hold and animation values before hardware access", async () => {
   await assert.rejects(
     execute("flash", { slot: "1", "hold-seconds": "3601" }, { env: {} }),
@@ -520,4 +1201,24 @@ test("rejects unsafe hold and animation values before hardware access", async ()
     execute("flash", { slot: "1", speed: "1.5" }, { env: {} }),
     /0 through 1/,
   );
+});
+
+test("rejects Agent-key snake and gradient effects with ambient guidance", async () => {
+  for (const effect of ["snake", "gradient"]) {
+    await assert.rejects(
+      execute(
+        "set",
+        { slot: "4", color: "green", effect },
+        {
+          Device: class {
+            constructor() {
+              throw new Error("HID should not open");
+            }
+          },
+          env: {},
+        },
+      ),
+      new RegExp(`${effect}.*not supported.*--zone ambient`),
+    );
+  }
 });
