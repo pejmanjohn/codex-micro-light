@@ -1,0 +1,28 @@
+{
+  "name": "codex-micro-light",
+  "version": "0.1.0",
+  "description": "Control a Codex Micro Agent-key light from Codex tasks and automations.",
+  "author": {
+    "name": "Pejman",
+    "url": "https://github.com/pejmanjohn"
+  },
+  "homepage": "https://github.com/pejmanjohn/codex-micro-light",
+  "repository": "https://github.com/pejmanjohn/codex-micro-light",
+  "license": "MIT",
+  "keywords": ["codex", "codex-micro", "hardware", "notifications", "automation"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex Micro Light",
+    "shortDescription": "Signal task results on a Codex Micro.",
+    "longDescription": "Flash the Agent key assigned to the current Codex task in any color or built-in effect, including automation notifications.",
+    "developerName": "Pejman",
+    "category": "Productivity",
+    "capabilities": ["Local device lighting"],
+    "websiteURL": "https://github.com/pejmanjohn/codex-micro-light",
+    "defaultPrompt": [
+      "Flash this task's Codex Micro key green.",
+      "Cycle this task's light through a rainbow.",
+      "Notify me on the Codex Micro when this task finishes."
+    ]
+  }
+}

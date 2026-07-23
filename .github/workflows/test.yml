@@ -1,0 +1,28 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check entry points
+        run: |
+          zsh -n plugins/codex-micro-light/skills/setmicrolight/scripts/set-micro-light
+          node --check plugins/codex-micro-light/skills/setmicrolight/scripts/set-micro-light.cjs
+          node --check plugins/codex-micro-light/skills/setmicrolight/scripts/lib/codex-micro-hid.cjs
+          node --check plugins/codex-micro-light/skills/setmicrolight/scripts/lib/hid-write-lock.cjs
+          node --check plugins/codex-micro-light/skills/setmicrolight/scripts/lib/resolve-agent-slot.cjs
+      - name: Run hardware-free tests
+        run: node --test test/*.test.cjs
+      - name: Validate plugin, marketplace, and skill metadata
+        run: node scripts/validate-repository.cjs

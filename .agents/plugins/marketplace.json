@@ -1,0 +1,20 @@
+{
+  "name": "codex-micro-light",
+  "interface": {
+    "displayName": "Codex Micro Light"
+  },
+  "plugins": [
+    {
+      "name": "codex-micro-light",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-micro-light"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

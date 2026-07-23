@@ -1,0 +1,22 @@
+#!/bin/zsh
+set -euo pipefail
+
+script_dir=${0:A:h}
+
+# Resolution and validation never need HID. Use Node directly so dry runs stay
+# quiet instead of emitting Electron's harmless macOS codesign diagnostic.
+if [[ " ${*} " == *" --dry-run "* || "${1:-}" == "resolve" || "${1:-}" == "help" || "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  exec /usr/bin/env node "$script_dir/set-micro-light.cjs" "$@"
+fi
+
+for runtime in \
+  /Applications/input.app/Contents/MacOS/input \
+  /Applications/Input.app/Contents/MacOS/input
+do
+  if [[ -x "$runtime" ]]; then
+    export ELECTRON_RUN_AS_NODE=1
+    exec "$runtime" "$script_dir/set-micro-light.cjs" "$@"
+  fi
+done
+
+exec /usr/bin/env node "$script_dir/set-micro-light.cjs" "$@"
